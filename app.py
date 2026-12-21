@@ -85,7 +85,16 @@ CREATE TABLE IF NOT EXISTS dietas (
     pct_grasas REAL NOT NULL,
     descripcion TEXT
 );
+CREATE TABLE IF NOT EXISTS plan_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dieta_id INTEGER NOT NULL REFERENCES dietas(id) ON DELETE CASCADE,
+    comida TEXT NOT NULL CHECK (comida IN ('desayuno','media_manana','comida','merienda','cena')),
+    alimento_id INTEGER NOT NULL REFERENCES alimentos(id) ON DELETE CASCADE,
+    gramos REAL NOT NULL CHECK (gramos > 0)
+);
 """
+
+COMIDAS = ("desayuno", "media_manana", "comida", "merienda", "cena")
 
 # (nombre, categoría, kcal, proteínas, carbohidratos, grasas) por 100 g
 ALIMENTOS = [
@@ -115,6 +124,10 @@ ALIMENTOS = [
     ("Aceite de oliva", "Grasas", 884, 0, 0, 100),
     ("Almendras", "Frutos secos", 579, 21, 22, 50),
     ("Nueces", "Frutos secos", 654, 15, 14, 65),
+    ("Jamón serrano", "Carnes", 241, 31, 0, 13),
+    ("Tortilla de patata", "Huevos y lácteos", 150, 6.5, 10, 9.5),
+    ("Sardinas", "Pescados", 135, 19, 0, 6),
+    ("Pimiento rojo", "Verduras", 31, 1, 6, 0.3),
 ]
 
 PACIENTES = [
@@ -437,21 +450,89 @@ def alimentos():
 
 @app.route("/api/dietas")
 def dietas():
-    out = []
     rows = get_db().execute(
         "SELECT d.*, p.nombre || ' ' || p.apellidos AS paciente FROM dietas d"
         " JOIN pacientes p ON p.id = d.paciente_id ORDER BY d.id"
     )
-    for r in rows:
-        d = dict(r)
-        k = d["kcal_objetivo"]
-        d["macros"] = {
-            "proteinas_g": round(k * d["pct_proteinas"] / 100 / 4),
-            "carbohidratos_g": round(k * d["pct_carbohidratos"] / 100 / 4),
-            "grasas_g": round(k * d["pct_grasas"] / 100 / 9),
-        }
-        out.append(d)
-    return jsonify(out)
+    return jsonify([dieta_dict(r) for r in rows])
+
+
+def dieta_dict(row):
+    d = dict(row)
+    k = d["kcal_objetivo"]
+    d["macros"] = {
+        "proteinas_g": round(k * d["pct_proteinas"] / 100 / 4),
+        "carbohidratos_g": round(k * d["pct_carbohidratos"] / 100 / 4),
+        "grasas_g": round(k * d["pct_grasas"] / 100 / 9),
+    }
+    return d
+
+
+@app.route("/api/dietas", methods=["POST"])
+def dietas_alta():
+    db = get_db()
+    d = request.get_json(force=True)
+    try:
+        pct = [num(d.get(k), k, 0, 100, True) for k in ("pct_proteinas", "pct_carbohidratos", "pct_grasas")]
+        if round(sum(pct)) != 100:
+            raise ValueError("los porcentajes deben sumar 100")
+        cur = db.execute(
+            "INSERT INTO dietas (paciente_id, nombre, kcal_objetivo, pct_proteinas, pct_carbohidratos,"
+            " pct_grasas, descripcion) VALUES (?,?,?,?,?,?,?)",
+            (int(d["paciente_id"]), d["nombre"].strip() or None, num(d.get("kcal_objetivo"), "Kcal", 500, 10000, True),
+             *pct, d.get("descripcion", "")),
+        )
+        db.commit()
+    except (KeyError, ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as e:
+        db.rollback()
+        return jsonify(error=f"Datos no válidos: {e}"), 400
+    return jsonify(id=cur.lastrowid), 201
+
+
+@app.route("/api/dietas/<int:did>", methods=["GET", "DELETE"])
+def dieta(did):
+    db = get_db()
+    row = db.execute(
+        "SELECT d.*, p.nombre || ' ' || p.apellidos AS paciente FROM dietas d"
+        " JOIN pacientes p ON p.id = d.paciente_id WHERE d.id = ?", (did,)
+    ).fetchone()
+    if row is None:
+        return jsonify(error="Dieta no encontrada"), 404
+    if request.method == "DELETE":
+        db.execute("DELETE FROM dietas WHERE id = ?", (did,))
+        db.commit()
+        return "", 204
+    d = dieta_dict(row)
+    d["items"] = [
+        dict(r) for r in db.execute(
+            "SELECT comida, alimento_id, gramos FROM plan_items WHERE dieta_id = ? ORDER BY id", (did,)
+        )
+    ]
+    return jsonify(d)
+
+
+@app.route("/api/dietas/<int:did>/plan", methods=["PUT"])
+def dieta_plan(did):
+    """Sustituye el plan completo (comida, alimento, gramos). Los totales se calculan en el cliente."""
+    db = get_db()
+    if db.execute("SELECT 1 FROM dietas WHERE id = ?", (did,)).fetchone() is None:
+        return jsonify(error="Dieta no encontrada"), 404
+    try:
+        items = request.get_json(force=True)["items"]
+        filas = []
+        for it in items:
+            if it["comida"] not in COMIDAS:
+                raise ValueError("comida no válida")
+            if db.execute("SELECT 1 FROM alimentos WHERE id = ?", (int(it["alimento_id"]),)).fetchone() is None:
+                raise ValueError("alimento no existe")
+            filas.append((did, it["comida"], int(it["alimento_id"]), num(it["gramos"], "Gramos", 1, 5000, True)))
+        db.execute("DELETE FROM plan_items WHERE dieta_id = ?", (did,))
+        db.executemany("INSERT INTO plan_items (dieta_id, comida, alimento_id, gramos) VALUES (?,?,?,?)", filas)
+        db.commit()
+    except (KeyError, ValueError, TypeError) as e:
+        db.rollback()
+        return jsonify(error=f"Datos no válidos: {e}"), 400
+    return jsonify(ok=True, items=len(filas))
 
 
 # ---------- Arranque ----------
