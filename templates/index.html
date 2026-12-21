@@ -1,1 +1,148 @@
-<!-- Interfaz -->
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nutrium clon</title>
+<style>
+  :root { --bg:#F8FAFC; --card:#FFFFFF; --primary:#10B981; --primary-d:#059669; --text:#1E293B; --muted:#64748B; --border:#E2E8F0; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  aside { position:fixed; inset:0 auto 0 0; width:230px; background:var(--card); border-right:1px solid var(--border); display:flex; flex-direction:column; padding:20px 12px; }
+  .logo { font-size:20px; font-weight:700; color:var(--primary-d); padding:0 12px 20px; }
+  nav a { display:flex; align-items:center; gap:10px; padding:10px 12px; margin-bottom:4px; border-radius:8px; color:var(--text); text-decoration:none; font-size:15px; cursor:pointer; }
+  nav a:hover { background:#ECFDF5; }
+  nav a.active { background:var(--primary); color:#fff; }
+  main { margin-left:230px; padding:28px 36px; }
+  h1 { margin:0 0 20px; font-size:24px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; margin-bottom:18px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:16px; }
+  .stat { font-size:30px; font-weight:700; color:var(--primary-d); }
+  .muted { color:var(--muted); font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; }
+  tr.click { cursor:pointer; } tr.click:hover { background:#F1F5F9; }
+  input, select, button { font:inherit; padding:8px 10px; border:1px solid var(--border); border-radius:8px; }
+  button { background:var(--primary); color:#fff; border:none; cursor:pointer; } button:hover { background:var(--primary-d); }
+  button.sec { background:#fff; color:var(--text); border:1px solid var(--border); }
+  .bar { display:flex; gap:10px; margin-bottom:14px; }
+  .bar input { flex:1; }
+  form.f { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; }
+  .tag { display:inline-block; padding:2px 8px; border-radius:99px; background:#ECFDF5; color:var(--primary-d); font-size:12px; }
+  .macro { height:10px; border-radius:6px; background:var(--border); overflow:hidden; display:flex; }
+  .macro i { display:block; height:100%; }
+</style>
+</head>
+<body>
+<aside>
+  <div class="logo">🥗 Nutrium clon</div>
+  <nav id="menu">
+    <a data-v="inicio" class="active">🏠 Inicio</a>
+    <a data-v="pacientes">👥 Pacientes</a>
+    <a data-v="agenda">📅 Agenda</a>
+    <a data-v="alimentos">🍎 Alimentos</a>
+    <a data-v="dietas">📋 Dietas</a>
+    <a data-v="recetas">🍲 Recetas</a>
+    <a data-v="mensajes">💬 Mensajes</a>
+  </nav>
+</aside>
+<main><div id="vista"></div></main>
+
+<script>
+const $ = s => document.querySelector(s);
+const api = (u, o) => fetch(u, o).then(r => r.ok && r.status !== 204 ? r.json() : r.json().catch(() => ({})));
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const vista = h => $("#vista").innerHTML = h;
+const post = (u, d) => api(u, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(d)});
+
+const vistas = {
+  async inicio() {
+    const r = await api("/api/resumen");
+    vista(`<h1>Inicio</h1>
+      <div class="grid">
+        <div class="card"><div class="stat">${r.pacientes}</div><div class="muted">Pacientes</div></div>
+        <div class="card"><div class="stat">${r.dietas}</div><div class="muted">Dietas</div></div>
+        <div class="card"><div class="stat">${r.alimentos}</div><div class="muted">Alimentos</div></div>
+      </div>
+      <div class="card"><h3>Próximas consultas</h3><table>
+        <tr><th>Fecha</th><th>Paciente</th><th>Motivo</th></tr>
+        ${r.proximas.map(c => `<tr><td>${esc(c.fecha)}</td><td>${esc(c.paciente)}</td><td>${esc(c.motivo)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">Sin consultas próximas</td></tr>'}
+      </table></div>`);
+  },
+  async pacientes(q = "") {
+    const l = await api("/api/pacientes?q=" + encodeURIComponent(q));
+    vista(`<h1>Pacientes</h1>
+      <div class="bar"><input id="q" placeholder="Buscar paciente..." value="${esc(q)}"><button onclick="vistas.pacientes($('#q').value)">Buscar</button><button class="sec" onclick="formPaciente()">+ Nuevo</button></div>
+      <div id="form"></div>
+      <div class="card"><table><tr><th>Nombre</th><th>Edad</th><th>IMC</th><th>GET</th><th>Objetivo</th></tr>
+      ${l.map(p => `<tr class="click" onclick="ficha(${p.id})"><td>${esc(p.nombre)} ${esc(p.apellidos)}</td><td>${p.edad}</td><td>${p.calculos.imc} <span class="tag">${p.calculos.categoria_imc}</span></td><td>${p.calculos.get} kcal</td><td>${esc(p.objetivo)}</td></tr>`).join("")}
+      </table></div>`);
+  },
+  async agenda() {
+    const l = await api("/api/consultas");
+    vista(`<h1>Agenda</h1><div class="card"><table><tr><th>Fecha</th><th>Paciente</th><th>Motivo</th><th>Peso</th><th>Estado</th></tr>
+      ${l.map(c => `<tr><td>${esc(c.fecha)}</td><td>${esc(c.paciente)}</td><td>${esc(c.motivo)}</td><td>${c.peso_kg ?? "—"}</td><td><span class="tag">${esc(c.estado)}</span></td></tr>`).join("")}</table></div>`);
+  },
+  async alimentos(q = "") {
+    const l = await api("/api/alimentos?q=" + encodeURIComponent(q));
+    vista(`<h1>Alimentos</h1><div class="bar"><input id="q" placeholder="Buscar alimento o categoría..." value="${esc(q)}"><button onclick="vistas.alimentos($('#q').value)">Buscar</button></div>
+      <div class="card"><p class="muted">Valores por 100 g</p><table><tr><th>Alimento</th><th>Categoría</th><th>kcal</th><th>Prot.</th><th>Hidr.</th><th>Grasas</th></tr>
+      ${l.map(a => `<tr><td>${esc(a.nombre)}</td><td>${esc(a.categoria)}</td><td>${a.kcal}</td><td>${a.proteinas}</td><td>${a.carbohidratos}</td><td>${a.grasas}</td></tr>`).join("")}</table></div>`);
+  },
+  async dietas() {
+    const l = await api("/api/dietas");
+    vista(`<h1>Dietas</h1>` + l.map(d => `<div class="card"><b>${esc(d.nombre)}</b> <span class="muted">· ${esc(d.paciente)}</span>
+      <p>${d.kcal_objetivo} kcal · P ${d.macros.proteinas_g} g · H ${d.macros.carbohidratos_g} g · G ${d.macros.grasas_g} g</p>${barra(d.pct_proteinas, d.pct_carbohidratos, d.pct_grasas)}
+      <p class="muted">${esc(d.descripcion)}</p></div>`).join(""));
+  },
+  recetas() { vista(`<h1>Recetas</h1><div class="card muted">Módulo pendiente.</div>`); },
+  mensajes() { vista(`<h1>Mensajes</h1><div class="card muted">Módulo pendiente.</div>`); },
+};
+
+const barra = (p, c, g) => `<div class="macro"><i style="width:${p}%;background:#10B981" title="Proteínas"></i><i style="width:${c}%;background:#3B82F6" title="Hidratos"></i><i style="width:${g}%;background:#F59E0B" title="Grasas"></i></div>
+  <div class="muted">Proteínas ${p}% · Hidratos ${c}% · Grasas ${g}%</div>`;
+
+async function ficha(id) {
+  const p = await api("/api/pacientes/" + id), c = p.calculos, m = c.macros;
+  vista(`<button class="sec" onclick="vistas.pacientes()">← Volver</button>
+    <h1 style="margin-top:14px">${esc(p.nombre)} ${esc(p.apellidos)}</h1>
+    <div class="grid">
+      <div class="card"><div class="stat">${c.imc}</div><div class="muted">IMC · ${c.categoria_imc}</div></div>
+      <div class="card"><div class="stat">${c.tmb}</div><div class="muted">TMB kcal (Mifflin-St Jeor)</div></div>
+      <div class="card"><div class="stat">${c.get}</div><div class="muted">Gasto energético total kcal</div></div>
+    </div>
+    <div class="card"><h3>Macronutrientes (25/50/25)</h3>
+      <p>Proteínas ${m.proteinas.g} g (${m.proteinas.kcal} kcal) · Hidratos ${m.carbohidratos.g} g (${m.carbohidratos.kcal} kcal) · Grasas ${m.grasas.g} g (${m.grasas.kcal} kcal)</p>${barra(25, 50, 25)}</div>
+    <div class="card"><h3>Datos</h3><p>${p.edad} años · ${p.altura_cm} cm · ${p.peso_kg} kg · ${esc(p.email)} · ${esc(p.telefono)}<br>Objetivo: ${esc(p.objetivo)}</p>
+      <button class="sec" onclick="borrar(${p.id})">Eliminar paciente</button></div>
+    <div class="card"><h3>Consultas</h3><table><tr><th>Fecha</th><th>Motivo</th><th>Peso</th><th>Notas</th></tr>
+      ${p.consultas.map(x => `<tr><td>${esc(x.fecha)}</td><td>${esc(x.motivo)}</td><td>${x.peso_kg ?? "—"}</td><td>${esc(x.notas)}</td></tr>`).join("")}</table></div>`);
+}
+
+async function borrar(id) { if (confirm("¿Eliminar paciente y sus datos?")) { await api("/api/pacientes/" + id, {method:"DELETE"}); vistas.pacientes(); } }
+
+function formPaciente() {
+  $("#form").innerHTML = `<form class="card f" onsubmit="guardarPaciente(event)">
+    <input name="nombre" placeholder="Nombre" required><input name="apellidos" placeholder="Apellidos" required>
+    <select name="sexo"><option value="F">Mujer</option><option value="M">Hombre</option></select>
+    <input name="fecha_nacimiento" type="date" required><input name="email" type="email" placeholder="Email"><input name="telefono" placeholder="Teléfono">
+    <input name="altura_cm" type="number" step="0.1" placeholder="Altura (cm)" required><input name="peso_kg" type="number" step="0.1" placeholder="Peso (kg)" required>
+    <select name="actividad"><option value="1.2">Sedentario</option><option value="1.375" selected>Ligera</option><option value="1.55">Moderada</option><option value="1.725">Intensa</option></select>
+    <input name="objetivo" placeholder="Objetivo"><button>Guardar</button></form>`;
+}
+async function guardarPaciente(e) {
+  e.preventDefault();
+  const r = await post("/api/pacientes", Object.fromEntries(new FormData(e.target)));
+  if (r.error) alert(r.error); else vistas.pacientes();
+}
+
+$("#menu").addEventListener("click", e => {
+  const a = e.target.closest("a"); if (!a) return;
+  document.querySelectorAll("#menu a").forEach(x => x.classList.toggle("active", x === a));
+  vistas[a.dataset.v]();
+});
+vistas.inicio();
+</script>
+</body>
+</html>

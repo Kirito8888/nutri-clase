@@ -1,1 +1,354 @@
-# Archivo principal
+"""Nutrium clon - app Flask + SQLite, lista para empaquetar con PyInstaller."""
+import os
+import socket
+import sqlite3
+import sys
+import threading
+import webbrowser
+from datetime import date, timedelta
+
+from flask import Flask, g, jsonify, render_template, request
+
+
+def resource_path(rel):
+    """Ruta a recursos de solo lectura (templates/static), compatible con PyInstaller."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+
+def data_dir():
+    """Carpeta escribible para nutrium.db (junto al .exe si está empaquetado)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+DB_PATH = os.path.join(data_dir(), "nutrium.db")
+
+app = Flask(
+    __name__,
+    template_folder=resource_path("templates"),
+    static_folder=resource_path("static"),
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS pacientes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nombre TEXT NOT NULL,
+    apellidos TEXT NOT NULL,
+    sexo TEXT NOT NULL CHECK (sexo IN ('M','F')),
+    fecha_nacimiento TEXT NOT NULL,
+    email TEXT,
+    telefono TEXT,
+    altura_cm REAL NOT NULL,
+    peso_kg REAL NOT NULL,
+    actividad REAL NOT NULL DEFAULT 1.375,
+    objetivo TEXT
+);
+CREATE TABLE IF NOT EXISTS consultas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    paciente_id INTEGER NOT NULL REFERENCES pacientes(id) ON DELETE CASCADE,
+    fecha TEXT NOT NULL,
+    motivo TEXT,
+    peso_kg REAL,
+    notas TEXT,
+    estado TEXT NOT NULL DEFAULT 'programada'
+);
+CREATE TABLE IF NOT EXISTS alimentos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nombre TEXT NOT NULL UNIQUE,
+    categoria TEXT NOT NULL,
+    kcal REAL NOT NULL,
+    proteinas REAL NOT NULL,
+    carbohidratos REAL NOT NULL,
+    grasas REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dietas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    paciente_id INTEGER NOT NULL REFERENCES pacientes(id) ON DELETE CASCADE,
+    nombre TEXT NOT NULL,
+    kcal_objetivo REAL NOT NULL,
+    pct_proteinas REAL NOT NULL,
+    pct_carbohidratos REAL NOT NULL,
+    pct_grasas REAL NOT NULL,
+    descripcion TEXT
+);
+"""
+
+# (nombre, categoría, kcal, proteínas, carbohidratos, grasas) por 100 g
+ALIMENTOS = [
+    ("Arroz blanco cocido", "Cereales", 130, 2.7, 28, 0.3),
+    ("Pan integral", "Cereales", 247, 13, 41, 3.4),
+    ("Avena en copos", "Cereales", 389, 16.9, 66, 6.9),
+    ("Pasta cocida", "Cereales", 158, 5.8, 31, 0.9),
+    ("Patata cocida", "Verduras", 87, 1.9, 20, 0.1),
+    ("Tomate", "Verduras", 18, 0.9, 3.9, 0.2),
+    ("Zanahoria", "Verduras", 41, 0.9, 10, 0.2),
+    ("Brócoli", "Verduras", 34, 2.8, 7, 0.4),
+    ("Espinacas", "Verduras", 23, 2.9, 3.6, 0.4),
+    ("Manzana", "Frutas", 52, 0.3, 14, 0.2),
+    ("Plátano", "Frutas", 89, 1.1, 23, 0.3),
+    ("Naranja", "Frutas", 47, 0.9, 12, 0.1),
+    ("Pechuga de pollo", "Carnes", 165, 31, 0, 3.6),
+    ("Ternera magra", "Carnes", 170, 26, 0, 7),
+    ("Salmón", "Pescados", 208, 20, 0, 13),
+    ("Merluza", "Pescados", 82, 17.8, 0, 0.9),
+    ("Atún en lata al natural", "Pescados", 116, 26, 0, 1),
+    ("Huevo", "Huevos y lácteos", 143, 12.6, 0.7, 9.5),
+    ("Leche semidesnatada", "Huevos y lácteos", 46, 3.4, 4.8, 1.6),
+    ("Yogur natural", "Huevos y lácteos", 61, 3.5, 4.7, 3.3),
+    ("Queso fresco", "Huevos y lácteos", 98, 11, 3.4, 4.3),
+    ("Lentejas cocidas", "Legumbres", 116, 9, 20, 0.4),
+    ("Garbanzos cocidos", "Legumbres", 164, 8.9, 27, 2.6),
+    ("Aceite de oliva", "Grasas", 884, 0, 0, 100),
+    ("Almendras", "Frutos secos", 579, 21, 22, 50),
+    ("Nueces", "Frutos secos", 654, 15, 14, 65),
+]
+
+PACIENTES = [
+    ("María", "García López", "F", "1990-04-12", "maria.garcia@example.com", "600111222", 165, 68.0, 1.375, "Pérdida de peso"),
+    ("Juan", "Martínez Ruiz", "M", "1985-09-30", "juan.martinez@example.com", "600333444", 178, 84.5, 1.55, "Ganancia muscular"),
+    ("Lucía", "Fernández Soto", "F", "1998-01-22", "lucia.fernandez@example.com", "600555666", 160, 55.0, 1.2, "Mantenimiento"),
+    ("Carlos", "Sánchez Gil", "M", "1972-11-05", "carlos.sanchez@example.com", "600777888", 172, 92.0, 1.375, "Control de colesterol"),
+]
+
+
+def init_db():
+    db = sqlite3.connect(DB_PATH)
+    db.executescript(SCHEMA)
+    db.execute("PRAGMA foreign_keys = ON")
+    if db.execute("SELECT COUNT(*) FROM pacientes").fetchone()[0] == 0:
+        db.executemany(
+            "INSERT INTO pacientes (nombre, apellidos, sexo, fecha_nacimiento, email, telefono,"
+            " altura_cm, peso_kg, actividad, objetivo) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            PACIENTES,
+        )
+        hoy = date.today()
+        consultas = [
+            (1, (hoy - timedelta(days=30)).isoformat(), "Primera visita", 70.5, "Valoración inicial.", "realizada"),
+            (1, (hoy - timedelta(days=2)).isoformat(), "Seguimiento", 68.0, "Buena adherencia.", "realizada"),
+            (1, (hoy + timedelta(days=12)).isoformat(), "Seguimiento", None, "", "programada"),
+            (2, (hoy - timedelta(days=14)).isoformat(), "Primera visita", 83.0, "Plan de hipertrofia.", "realizada"),
+            (2, (hoy + timedelta(days=1)).isoformat(), "Revisión de dieta", None, "", "programada"),
+            (3, (hoy + timedelta(days=5)).isoformat(), "Primera visita", None, "", "programada"),
+            (4, (hoy - timedelta(days=7)).isoformat(), "Control analítica", 93.0, "Reducir grasas saturadas.", "realizada"),
+        ]
+        db.executemany(
+            "INSERT INTO consultas (paciente_id, fecha, motivo, peso_kg, notas, estado) VALUES (?,?,?,?,?,?)",
+            consultas,
+        )
+        db.executemany(
+            "INSERT INTO dietas (paciente_id, nombre, kcal_objetivo, pct_proteinas, pct_carbohidratos,"
+            " pct_grasas, descripcion) VALUES (?,?,?,?,?,?,?)",
+            [
+                (1, "Déficit moderado", 1600, 25, 45, 30, "Desayuno ligero, cena temprana."),
+                (2, "Superávit limpio", 3000, 25, 50, 25, "5 comidas al día, proteína en cada una."),
+                (4, "Mediterránea baja en grasa saturada", 2100, 20, 50, 30, "Más legumbres y pescado azul."),
+            ],
+        )
+    db.executemany(
+        "INSERT OR IGNORE INTO alimentos (nombre, categoria, kcal, proteinas, carbohidratos, grasas)"
+        " VALUES (?,?,?,?,?,?)",
+        ALIMENTOS,
+    )
+    db.commit()
+    db.close()
+
+
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_exc):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+# ---------- Cálculos nutricionales ----------
+def edad(fecha_nac):
+    n = date.fromisoformat(fecha_nac)
+    h = date.today()
+    return h.year - n.year - ((h.month, h.day) < (n.month, n.day))
+
+
+def calcular(peso, altura_cm, anios, sexo, actividad, pct=(25, 50, 25)):
+    """IMC, TMB (Mifflin-St Jeor), GET y reparto de macros (g y kcal)."""
+    imc = peso / (altura_cm / 100) ** 2
+    tmb = 10 * peso + 6.25 * altura_cm - 5 * anios + (5 if sexo == "M" else -161)
+    get = tmb * actividad
+    kcal_p, kcal_c, kcal_g = (get * p / 100 for p in pct)
+    if imc < 18.5:
+        cat = "Bajo peso"
+    elif imc < 25:
+        cat = "Normopeso"
+    elif imc < 30:
+        cat = "Sobrepeso"
+    else:
+        cat = "Obesidad"
+    return {
+        "imc": round(imc, 1),
+        "categoria_imc": cat,
+        "tmb": round(tmb),
+        "get": round(get),
+        "macros": {
+            "proteinas": {"g": round(kcal_p / 4), "kcal": round(kcal_p)},
+            "carbohidratos": {"g": round(kcal_c / 4), "kcal": round(kcal_c)},
+            "grasas": {"g": round(kcal_g / 9), "kcal": round(kcal_g)},
+        },
+    }
+
+
+def paciente_dict(row):
+    d = dict(row)
+    d["edad"] = edad(d["fecha_nacimiento"])
+    d["calculos"] = calcular(d["peso_kg"], d["altura_cm"], d["edad"], d["sexo"], d["actividad"])
+    return d
+
+
+# ---------- Rutas ----------
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/resumen")
+def resumen():
+    db = get_db()
+    hoy = date.today().isoformat()
+    return jsonify(
+        pacientes=db.execute("SELECT COUNT(*) FROM pacientes").fetchone()[0],
+        alimentos=db.execute("SELECT COUNT(*) FROM alimentos").fetchone()[0],
+        dietas=db.execute("SELECT COUNT(*) FROM dietas").fetchone()[0],
+        proximas=[
+            dict(r)
+            for r in db.execute(
+                "SELECT c.*, p.nombre || ' ' || p.apellidos AS paciente FROM consultas c"
+                " JOIN pacientes p ON p.id = c.paciente_id"
+                " WHERE c.fecha >= ? AND c.estado = 'programada' ORDER BY c.fecha LIMIT 5",
+                (hoy,),
+            )
+        ],
+    )
+
+
+@app.route("/api/pacientes", methods=["GET", "POST"])
+def pacientes():
+    db = get_db()
+    if request.method == "POST":
+        d = request.get_json(force=True)
+        try:
+            cur = db.execute(
+                "INSERT INTO pacientes (nombre, apellidos, sexo, fecha_nacimiento, email, telefono,"
+                " altura_cm, peso_kg, actividad, objetivo) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    d["nombre"].strip(), d["apellidos"].strip(), d["sexo"], d["fecha_nacimiento"],
+                    d.get("email", ""), d.get("telefono", ""), float(d["altura_cm"]),
+                    float(d["peso_kg"]), float(d.get("actividad", 1.375)), d.get("objetivo", ""),
+                ),
+            )
+            db.commit()
+        except (KeyError, ValueError, sqlite3.IntegrityError) as e:
+            return jsonify(error=f"Datos no válidos: {e}"), 400
+        return jsonify(id=cur.lastrowid), 201
+    q = f"%{request.args.get('q', '')}%"
+    rows = db.execute(
+        "SELECT * FROM pacientes WHERE nombre || ' ' || apellidos LIKE ? ORDER BY apellidos", (q,)
+    )
+    return jsonify([paciente_dict(r) for r in rows])
+
+
+@app.route("/api/pacientes/<int:pid>", methods=["GET", "DELETE"])
+def paciente(pid):
+    db = get_db()
+    row = db.execute("SELECT * FROM pacientes WHERE id = ?", (pid,)).fetchone()
+    if row is None:
+        return jsonify(error="Paciente no encontrado"), 404
+    if request.method == "DELETE":
+        db.execute("DELETE FROM pacientes WHERE id = ?", (pid,))
+        db.commit()
+        return "", 204
+    d = paciente_dict(row)
+    d["consultas"] = [
+        dict(r) for r in db.execute("SELECT * FROM consultas WHERE paciente_id = ? ORDER BY fecha DESC", (pid,))
+    ]
+    d["dietas"] = [dict(r) for r in db.execute("SELECT * FROM dietas WHERE paciente_id = ?", (pid,))]
+    return jsonify(d)
+
+
+@app.route("/api/consultas", methods=["GET", "POST"])
+def consultas():
+    db = get_db()
+    if request.method == "POST":
+        d = request.get_json(force=True)
+        try:
+            cur = db.execute(
+                "INSERT INTO consultas (paciente_id, fecha, motivo, peso_kg, notas, estado)"
+                " VALUES (?,?,?,?,?,?)",
+                (int(d["paciente_id"]), d["fecha"], d.get("motivo", ""),
+                 float(d["peso_kg"]) if d.get("peso_kg") else None, d.get("notas", ""),
+                 d.get("estado", "programada")),
+            )
+            db.commit()
+        except (KeyError, ValueError, sqlite3.IntegrityError) as e:
+            return jsonify(error=f"Datos no válidos: {e}"), 400
+        return jsonify(id=cur.lastrowid), 201
+    rows = db.execute(
+        "SELECT c.*, p.nombre || ' ' || p.apellidos AS paciente FROM consultas c"
+        " JOIN pacientes p ON p.id = c.paciente_id ORDER BY c.fecha"
+    )
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/alimentos")
+def alimentos():
+    q = f"%{request.args.get('q', '')}%"
+    rows = get_db().execute(
+        "SELECT * FROM alimentos WHERE nombre LIKE ? OR categoria LIKE ? ORDER BY categoria, nombre", (q, q)
+    )
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/dietas")
+def dietas():
+    out = []
+    rows = get_db().execute(
+        "SELECT d.*, p.nombre || ' ' || p.apellidos AS paciente FROM dietas d"
+        " JOIN pacientes p ON p.id = d.paciente_id ORDER BY d.id"
+    )
+    for r in rows:
+        d = dict(r)
+        k = d["kcal_objetivo"]
+        d["macros"] = {
+            "proteinas_g": round(k * d["pct_proteinas"] / 100 / 4),
+            "carbohidratos_g": round(k * d["pct_carbohidratos"] / 100 / 4),
+            "grasas_g": round(k * d["pct_grasas"] / 100 / 9),
+        }
+        out.append(d)
+    return jsonify(out)
+
+
+# ---------- Arranque ----------
+def puerto_libre():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def main():
+    init_db()
+    puerto = int(os.environ.get("PORT") or puerto_libre())
+    url = f"http://127.0.0.1:{puerto}"
+    if not os.environ.get("NO_BROWSER"):
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    print(f"Nutrium clon en {url}  (Ctrl+C para salir)")
+    app.run(host="127.0.0.1", port=puerto, debug=False, use_reloader=False)
+
+
+if __name__ == "__main__":
+    main()
