@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import threading
 import webbrowser
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 
 from flask import Flask, g, jsonify, render_template, request
 
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS consultas (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     paciente_id INTEGER NOT NULL REFERENCES pacientes(id) ON DELETE CASCADE,
     fecha TEXT NOT NULL,
+    hora TEXT NOT NULL DEFAULT '',
     motivo TEXT,
     peso_kg REAL,
     notas TEXT,
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS plan_items (
 );
 """
 
+ESTADOS = ("programada", "realizada", "cancelada")
 COMIDAS = ("desayuno", "media_manana", "comida", "merienda", "cena")
 
 # (nombre, categoría, kcal, proteínas, carbohidratos, grasas) por 100 g
@@ -142,6 +144,9 @@ def init_db():
     db = sqlite3.connect(DB_PATH)
     db.executescript(SCHEMA)
     db.execute("PRAGMA foreign_keys = ON")
+    # Migración: bases de datos creadas antes de la Agenda no tienen la columna hora.
+    if "hora" not in [r[1] for r in db.execute("PRAGMA table_info(consultas)")]:
+        db.execute("ALTER TABLE consultas ADD COLUMN hora TEXT NOT NULL DEFAULT ''")
     if db.execute("SELECT COUNT(*) FROM pacientes").fetchone()[0] == 0:
         db.executemany(
             "INSERT INTO pacientes (nombre, apellidos, sexo, fecha_nacimiento, email, telefono,"
@@ -150,16 +155,18 @@ def init_db():
         )
         hoy = date.today()
         consultas = [
-            (1, (hoy - timedelta(days=30)).isoformat(), "Primera visita", 70.5, "Valoración inicial.", "realizada"),
-            (1, (hoy - timedelta(days=2)).isoformat(), "Seguimiento", 68.0, "Buena adherencia.", "realizada"),
-            (1, (hoy + timedelta(days=12)).isoformat(), "Seguimiento", None, "", "programada"),
-            (2, (hoy - timedelta(days=14)).isoformat(), "Primera visita", 83.0, "Plan de hipertrofia.", "realizada"),
-            (2, (hoy + timedelta(days=1)).isoformat(), "Revisión de dieta", None, "", "programada"),
-            (3, (hoy + timedelta(days=5)).isoformat(), "Primera visita", None, "", "programada"),
-            (4, (hoy - timedelta(days=7)).isoformat(), "Control analítica", 93.0, "Reducir grasas saturadas.", "realizada"),
+            (1, (hoy - timedelta(days=30)).isoformat(), "10:00", "Primera visita", 70.5, "Valoración inicial.", "realizada"),
+            (1, (hoy - timedelta(days=2)).isoformat(), "10:30", "Seguimiento", 68.0, "Buena adherencia.", "realizada"),
+            (1, (hoy + timedelta(days=12)).isoformat(), "10:00", "Seguimiento", None, "", "programada"),
+            (2, (hoy - timedelta(days=14)).isoformat(), "17:00", "Primera visita", 83.0, "Plan de hipertrofia.", "realizada"),
+            (2, (hoy + timedelta(days=1)).isoformat(), "17:30", "Revisión de dieta", None, "", "programada"),
+            (3, (hoy + timedelta(days=5)).isoformat(), "12:00", "Primera visita", None, "", "programada"),
+            (4, (hoy - timedelta(days=7)).isoformat(), "09:30", "Control analítica", 93.0, "Reducir grasas saturadas.", "realizada"),
+            (4, hoy.isoformat(), "09:00", "Seguimiento", None, "", "programada"),
+            (3, hoy.isoformat(), "11:30", "Revisión de dieta", None, "", "programada"),
         ]
         db.executemany(
-            "INSERT INTO consultas (paciente_id, fecha, motivo, peso_kg, notas, estado) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO consultas (paciente_id, fecha, hora, motivo, peso_kg, notas, estado) VALUES (?,?,?,?,?,?,?)",
             consultas,
         )
         db.executemany(
@@ -284,23 +291,38 @@ def index():
     return render_template("index.html")
 
 
+CITA_SQL = (
+    "SELECT c.*, p.nombre || ' ' || p.apellidos AS paciente FROM consultas c"
+    " JOIN pacientes p ON p.id = c.paciente_id"
+)
+
+
 @app.route("/api/resumen")
 def resumen():
+    """Datos del panel de Inicio: el día de hoy, la semana y lo que requiere atención."""
     db = get_db()
-    hoy = date.today().isoformat()
+    hoy = date.today()
+    h, en7 = hoy.isoformat(), (hoy + timedelta(days=7)).isoformat()
+    rows = lambda sql, *a: [dict(r) for r in db.execute(sql, a)]
+    one = lambda sql, *a: db.execute(sql, a).fetchone()[0]
     return jsonify(
-        pacientes=db.execute("SELECT COUNT(*) FROM pacientes").fetchone()[0],
-        alimentos=db.execute("SELECT COUNT(*) FROM alimentos").fetchone()[0],
-        dietas=db.execute("SELECT COUNT(*) FROM dietas").fetchone()[0],
-        proximas=[
-            dict(r)
-            for r in db.execute(
-                "SELECT c.*, p.nombre || ' ' || p.apellidos AS paciente FROM consultas c"
-                " JOIN pacientes p ON p.id = c.paciente_id"
-                " WHERE c.fecha >= ? AND c.estado = 'programada' ORDER BY c.fecha LIMIT 5",
-                (hoy,),
-            )
-        ],
+        hoy=h,
+        pacientes=one("SELECT COUNT(*) FROM pacientes"),
+        alimentos=one("SELECT COUNT(*) FROM alimentos"),
+        dietas=one("SELECT COUNT(*) FROM dietas"),
+        citas_hoy=rows(CITA_SQL + " WHERE c.fecha = ? AND c.estado != 'cancelada' ORDER BY c.hora, c.id", h),
+        citas_semana=one(
+            "SELECT COUNT(*) FROM consultas WHERE fecha > ? AND fecha <= ? AND estado = 'programada'", h, en7
+        ),
+        proximas=rows(CITA_SQL + " WHERE c.fecha > ? AND c.estado = 'programada' ORDER BY c.fecha, c.hora LIMIT 5", h),
+        # Citas ya pasadas que siguen sin marcarse como realizadas o canceladas.
+        sin_cerrar=rows(CITA_SQL + " WHERE c.fecha < ? AND c.estado = 'programada' ORDER BY c.fecha, c.hora", h),
+        # Pacientes sin ninguna cita programada desde hoy.
+        sin_cita=rows(
+            "SELECT id, nombre || ' ' || apellidos AS paciente, objetivo FROM pacientes p WHERE NOT EXISTS"
+            " (SELECT 1 FROM consultas c WHERE c.paciente_id = p.id AND c.estado = 'programada' AND c.fecha >= ?)"
+            " ORDER BY apellidos", h,
+        ),
     )
 
 
@@ -415,6 +437,23 @@ def medidas_baja(pid, mid):
     return "", 204
 
 
+def leer_cita(d):
+    """Valida y normaliza los datos de una cita (alta o edición)."""
+    fecha = d["fecha"]
+    date.fromisoformat(fecha)
+    hora = (d.get("hora") or "").strip()
+    if hora:
+        time.fromisoformat(hora)
+        hora = hora[:5]
+    estado = d.get("estado") or "programada"
+    if estado not in ESTADOS:
+        raise ValueError("estado no válido")
+    return (
+        int(d["paciente_id"]), fecha, hora, (d.get("motivo") or "").strip(),
+        num(d.get("peso_kg"), "Peso", 2, 500), d.get("notas") or "", estado,
+    )
+
+
 @app.route("/api/consultas", methods=["GET", "POST"])
 def consultas():
     db = get_db()
@@ -422,21 +461,51 @@ def consultas():
         d = request.get_json(force=True)
         try:
             cur = db.execute(
-                "INSERT INTO consultas (paciente_id, fecha, motivo, peso_kg, notas, estado)"
-                " VALUES (?,?,?,?,?,?)",
-                (int(d["paciente_id"]), d["fecha"], d.get("motivo", ""),
-                 float(d["peso_kg"]) if d.get("peso_kg") else None, d.get("notas", ""),
-                 d.get("estado", "programada")),
+                "INSERT INTO consultas (paciente_id, fecha, hora, motivo, peso_kg, notas, estado)"
+                " VALUES (?,?,?,?,?,?,?)", leer_cita(d),
             )
             db.commit()
-        except (KeyError, ValueError, sqlite3.IntegrityError) as e:
+        except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as e:
+            db.rollback()
             return jsonify(error=f"Datos no válidos: {e}"), 400
         return jsonify(id=cur.lastrowid), 201
+    # Rango opcional ?desde=YYYY-MM-DD&hasta=YYYY-MM-DD (ambos incluidos).
+    desde, hasta = request.args.get("desde"), request.args.get("hasta")
+    try:
+        for f in (desde, hasta):
+            if f:
+                date.fromisoformat(f)
+    except ValueError:
+        return jsonify(error="Fecha no válida"), 400
     rows = db.execute(
-        "SELECT c.*, p.nombre || ' ' || p.apellidos AS paciente FROM consultas c"
-        " JOIN pacientes p ON p.id = c.paciente_id ORDER BY c.fecha"
+        CITA_SQL + " WHERE (? IS NULL OR c.fecha >= ?) AND (? IS NULL OR c.fecha <= ?) ORDER BY c.fecha, c.hora, c.id",
+        (desde, desde, hasta, hasta),
     )
     return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/consultas/<int:cid>", methods=["PUT", "DELETE"])
+def consulta(cid):
+    db = get_db()
+    row = db.execute("SELECT * FROM consultas WHERE id = ?", (cid,)).fetchone()
+    if row is None:
+        return jsonify(error="Cita no encontrada"), 404
+    if request.method == "DELETE":
+        db.execute("DELETE FROM consultas WHERE id = ?", (cid,))
+        db.commit()
+        return "", 204
+    try:
+        # Los campos que no se envían se conservan (p. ej. solo cambiar el estado).
+        d = {**dict(row), **request.get_json(force=True)}
+        db.execute(
+            "UPDATE consultas SET paciente_id=?, fecha=?, hora=?, motivo=?, peso_kg=?, notas=?, estado=? WHERE id=?",
+            (*leer_cita(d), cid),
+        )
+        db.commit()
+    except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as e:
+        db.rollback()
+        return jsonify(error=f"Datos no válidos: {e}"), 400
+    return jsonify(ok=True)
 
 
 @app.route("/api/alimentos")

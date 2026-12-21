@@ -32,6 +32,31 @@
   .tag { display:inline-block; padding:2px 8px; border-radius:99px; background:#ECFDF5; color:var(--primary-d); font-size:12px; }
   .macro { height:10px; border-radius:6px; background:var(--border); overflow:hidden; display:flex; }
   .macro i { display:block; height:100%; }
+  .tag.warn { background:#FEF3C7; color:#92400E; } .tag.off { background:#F1F5F9; color:var(--muted); }
+  .row { display:flex; align-items:center; gap:10px; padding:8px 0; border-bottom:1px solid var(--border); }
+  .row:last-child { border-bottom:none; } .row .hora { width:52px; font-weight:600; } .row .grow { flex:1; }
+  .row.cancelada .grow { text-decoration:line-through; color:var(--muted); }
+  button.mini { padding:4px 8px; font-size:13px; }
+  .semana { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; }
+  .dia { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; min-height:110px; }
+  .dia.hoy { border-color:var(--primary); box-shadow:0 0 0 1px var(--primary); }
+  .dia h4 { margin:0 0 8px; font-size:13px; text-transform:capitalize; }
+  .cita { border-left:3px solid var(--primary); background:#F8FAFC; padding:6px 8px; margin-bottom:6px; border-radius:6px; font-size:13px; }
+  .cita.realizada { border-color:#94A3B8; } .cita.cancelada { border-color:#FCA5A5; text-decoration:line-through; color:var(--muted); }
+  #hoja { display:none; }
+  /* Impresión: solo se muestra la hoja de dieta para el paciente. */
+  @media print {
+    @page { margin:16mm; }
+    body { background:#fff; }
+    aside, main { display:none !important; }
+    #hoja { display:block; color:#000; font-size:12pt; }
+    #hoja h1 { font-size:20pt; margin:0 0 2pt; } #hoja h2 { font-size:13pt; margin:14pt 0 4pt; border-bottom:1.5pt solid #059669; padding-bottom:2pt; color:#059669; }
+    #hoja table { page-break-inside:avoid; } #hoja th, #hoja td { padding:3pt 6pt; border-bottom:0.5pt solid #999; }
+    #hoja th { color:#333; } #hoja .tot td { font-weight:700; border-top:1pt solid #333; }
+    #hoja .pie { margin-top:18pt; font-size:9pt; color:#555; }
+    #hoja .macrosr { display:flex; gap:24pt; margin:6pt 0; } #hoja .macrosr div { text-align:center; } #hoja .macrosr b { display:block; font-size:15pt; }
+    * { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+  }
 </style>
 </head>
 <body>
@@ -48,6 +73,7 @@
   </nav>
 </aside>
 <main><div id="vista"></div></main>
+<div id="hoja"></div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -56,19 +82,55 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const vista = h => $("#vista").innerHTML = h;
 const post = (u, d) => api(u, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(d)});
 
+// ---------- Fechas y citas ----------
+// Todo en hora local (toISOString devolvería UTC y desfasaría el día cerca de medianoche).
+const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const hoy = () => iso(new Date());
+const sumarDias = (f, n) => { const d = new Date(f + "T00:00:00"); d.setDate(d.getDate() + n); return iso(d); };
+const lunesDe = f => { const d = new Date(f + "T00:00:00"); return sumarDias(f, -((d.getDay() + 6) % 7)); };
+const AG = {lunes: null};
+const irA = v => document.querySelector(`#menu a[data-v="${v}"]`).click();
+
+function botonesCita(c, origen) {
+  const rec = origen;
+  const tag = c.estado === "programada" ? "" : `<span class="tag ${c.estado === "cancelada" ? "off" : ""}">${esc(c.estado)}</span> `;
+  const b = (txt, est, t) => `<button class="sec mini" title="${t}" onclick="estadoCita(${c.id}, '${est}', '${rec}')">${txt}</button>`;
+  return tag + (c.estado === "programada" ? b("✓", "realizada", "Marcar como realizada") + " " + b("✕", "cancelada", "Cancelar cita")
+    : b("↺", "programada", "Volver a programar")) + ` <button class="sec mini" title="Eliminar" onclick="borrarCita(${c.id}, '${rec}')">🗑</button>`;
+}
+const refrescar = o => vistas[o]();
+async function estadoCita(id, estado, rec) {
+  const r = await api("/api/consultas/" + id, {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({estado})});
+  if (r.error) alert(r.error); else refrescar(rec);
+}
+async function borrarCita(id, rec) { if (confirm("¿Eliminar esta cita?")) { await api("/api/consultas/" + id, {method:"DELETE"}); refrescar(rec); } }
+async function guardarCita(e) {
+  e.preventDefault();
+  const d = Object.fromEntries(new FormData(e.target)), r = await post("/api/consultas", d);
+  if (r.error) alert(r.error); else vistas.agenda(lunesDe(d.fecha));
+}
+
 const vistas = {
   async inicio() {
     const r = await api("/api/resumen");
-    vista(`<h1>Inicio</h1>
+    const f = new Date(r.hoy + "T00:00:00").toLocaleDateString("es-ES", {weekday:"long", day:"numeric", month:"long", year:"numeric"});
+    const fila = c => `<div class="row ${esc(c.estado)}"><span class="hora">${esc(c.hora) || "—"}</span>
+      <span class="grow"><b>${esc(c.paciente)}</b> <span class="muted">${esc(c.motivo)}</span></span>${botonesCita(c, "inicio")}</div>`;
+    vista(`<h1>Inicio <span class="muted" style="font-size:15px;font-weight:400">· ${f[0].toUpperCase() + f.slice(1)}</span></h1>
       <div class="grid">
-        <div class="card"><div class="stat">${r.pacientes}</div><div class="muted">Pacientes</div></div>
-        <div class="card"><div class="stat">${r.dietas}</div><div class="muted">Dietas</div></div>
-        <div class="card"><div class="stat">${r.alimentos}</div><div class="muted">Alimentos</div></div>
+        <div class="card"><div class="stat">${r.citas_hoy.filter(c => c.estado === "programada").length}</div><div class="muted">Citas pendientes hoy</div></div>
+        <div class="card"><div class="stat">${r.citas_semana}</div><div class="muted">Citas en los próximos 7 días</div></div>
+        <div class="card"><div class="stat">${r.pacientes}</div><div class="muted">Pacientes · ${r.dietas} dietas · ${r.alimentos} alimentos</div></div>
+        <div class="card"><div class="stat" style="color:${r.sin_cerrar.length ? "#B45309" : "#059669"}">${r.sin_cerrar.length}</div><div class="muted">Citas pasadas sin cerrar</div></div>
       </div>
-      <div class="card"><h3>Próximas consultas</h3><table>
-        <tr><th>Fecha</th><th>Paciente</th><th>Motivo</th></tr>
-        ${r.proximas.map(c => `<tr><td>${esc(c.fecha)}</td><td>${esc(c.paciente)}</td><td>${esc(c.motivo)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">Sin consultas próximas</td></tr>'}
-      </table></div>`);
+      <div class="card"><h3>Agenda de hoy</h3>${r.citas_hoy.map(fila).join("") || '<p class="muted">No hay citas hoy.</p>'}
+        <p><button class="sec" onclick="irA('agenda')">Abrir agenda</button></p></div>
+      ${r.sin_cerrar.length ? `<div class="card"><h3>Pendientes de cerrar</h3><p class="muted">Citas ya pasadas que siguen como «programada».</p>
+        ${r.sin_cerrar.map(c => `<div class="row"><span class="hora" style="width:100px;white-space:nowrap">${esc(c.fecha)}</span><span class="grow"><b>${esc(c.paciente)}</b> <span class="muted">${esc(c.motivo)}</span></span>${botonesCita(c, "inicio")}</div>`).join("")}</div>` : ""}
+      <div class="grid" style="align-items:start">
+        <div class="card"><h3>Próximas citas</h3>${r.proximas.map(c => `<div class="row"><span class="hora" style="width:100px;white-space:nowrap">${esc(c.fecha)}</span><span class="grow"><b>${esc(c.paciente)}</b> <span class="muted">${esc(c.hora)} ${esc(c.motivo)}</span></span></div>`).join("") || '<p class="muted">Sin citas próximas.</p>'}</div>
+        <div class="card"><h3>Pacientes sin próxima cita</h3>${r.sin_cita.map(p => `<div class="row"><span class="grow"><a href="#" onclick="ficha(${p.id});return false" style="color:inherit"><b>${esc(p.paciente)}</b></a> <span class="muted">${esc(p.objetivo)}</span></span></div>`).join("") || '<p class="muted">Todos tienen cita programada.</p>'}</div>
+      </div>`);
   },
   async pacientes(q = "") {
     const l = await api("/api/pacientes?q=" + encodeURIComponent(q));
@@ -79,10 +141,24 @@ const vistas = {
       ${l.map(p => `<tr class="click" onclick="ficha(${p.id})"><td>${esc(p.nombre)} ${esc(p.apellidos)}</td><td>${p.edad}</td><td>${p.calculos.imc} <span class="tag">${p.calculos.categoria_imc}</span></td><td>${p.calculos.get} kcal</td><td>${esc(p.objetivo)}</td></tr>`).join("")}
       </table></div>`);
   },
-  async agenda() {
-    const l = await api("/api/consultas");
-    vista(`<h1>Agenda</h1><div class="card"><table><tr><th>Fecha</th><th>Paciente</th><th>Motivo</th><th>Peso</th><th>Estado</th></tr>
-      ${l.map(c => `<tr><td>${esc(c.fecha)}</td><td>${esc(c.paciente)}</td><td>${esc(c.motivo)}</td><td>${c.peso_kg ?? "—"}</td><td><span class="tag">${esc(c.estado)}</span></td></tr>`).join("")}</table></div>`);
+  async agenda(lunes) {
+    AG.lunes = lunes || AG.lunes || lunesDe(hoy());
+    const fin = sumarDias(AG.lunes, 6);
+    const [l, pac] = await Promise.all([api(`/api/consultas?desde=${AG.lunes}&hasta=${fin}`), api("/api/pacientes")]);
+    const dias = [...Array(7)].map((_, i) => sumarDias(AG.lunes, i));
+    const nom = d => new Date(d + "T00:00:00").toLocaleDateString("es-ES", {weekday:"long", day:"numeric", month:"short"});
+    vista(`<h1>Agenda</h1>
+      <div class="bar"><button class="sec" onclick="vistas.agenda('${sumarDias(AG.lunes, -7)}')">← Semana anterior</button>
+        <button class="sec" onclick="vistas.agenda(lunesDe(hoy()))">Hoy</button>
+        <button class="sec" onclick="vistas.agenda('${sumarDias(AG.lunes, 7)}')">Semana siguiente →</button>
+        <span class="muted" style="align-self:center">${nom(AG.lunes)} – ${nom(fin)}</span></div>
+      <div class="semana">${dias.map(d => `<div class="dia ${d === hoy() ? "hoy" : ""}"><h4>${nom(d)}</h4>
+        ${l.filter(c => c.fecha === d).map(c => `<div class="cita ${esc(c.estado)}"><b>${esc(c.hora) || "—"}</b> ${esc(c.paciente)}<br><span class="muted">${esc(c.motivo)}</span>
+          <div style="margin-top:4px">${botonesCita(c, "agenda")}</div></div>`).join("") || '<span class="muted">Sin citas</span>'}</div>`).join("")}</div>
+      <div class="card" style="margin-top:18px"><h3>Nueva cita</h3><form class="f" onsubmit="guardarCita(event)">
+        <select name="paciente_id" required>${pac.map(p => `<option value="${p.id}">${esc(p.nombre)} ${esc(p.apellidos)}</option>`).join("")}</select>
+        <input name="fecha" type="date" value="${hoy()}" required><input name="hora" type="time" value="10:00">
+        <input name="motivo" placeholder="Motivo (seguimiento, primera visita...)"><button>Crear cita</button></form></div>`);
   },
   async alimentos() {
     const l = await cargarAlimentos();
@@ -98,6 +174,7 @@ const vistas = {
     vista(`<h1>Dietas</h1>` + l.map(d => `<div class="card"><b>${esc(d.nombre)}</b> <span class="muted">· ${esc(d.paciente)}</span>
       <p>${d.kcal_objetivo} kcal · P ${d.macros.proteinas_g} g · H ${d.macros.carbohidratos_g} g · G ${d.macros.grasas_g} g</p>${barra(d.pct_proteinas, d.pct_carbohidratos, d.pct_grasas)}
       <p class="muted">${esc(d.descripcion)}</p><button onclick="planificador(${d.id})">Planificar comidas</button>
+      <button class="sec" onclick="imprimirDieta(${d.id})">🖨 Imprimir / PDF</button>
       <button class="sec" onclick="borrarDieta(${d.id})">Eliminar</button></div>`).join("") + `
       <div class="card"><h3>Nueva dieta</h3><form class="f" onsubmit="guardarDieta(event)">
         <select name="paciente_id" required>${pac.map(p => `<option value="${p.id}">${esc(p.nombre)} ${esc(p.apellidos)}</option>`).join("")}</select>
@@ -158,7 +235,8 @@ async function planificador(id) {
         <input id="g-${k}" type="number" min="1" value="100" style="width:90px" title="Gramos"></div>
       <datalist id="dl-${k}">${ALIM.map(a => `<option value="${esc(a.nombre)}">`).join("")}</datalist>
       <table id="t-${k}"></table></div>`).join("")}
-    <button onclick="guardarPlan()">Guardar plan</button> <span class="muted" id="estado"></span>`);
+    <button onclick="guardarPlan()">Guardar plan</button>
+    <button class="sec" onclick="imprimirDieta()">🖨 Imprimir / PDF para el paciente</button> <span class="muted" id="estado"></span>`);
   pintarPlan();
 }
 
@@ -197,8 +275,37 @@ async function guardarPlan() {
   $("#estado").textContent = r.error ? r.error : "Plan guardado ✓";
 }
 
+// ---------- Impresión de la dieta (hoja limpia para el paciente) ----------
+// Se rellena #hoja, que el CSS @media print muestra en exclusiva. Sin librerías ni internet:
+// en el diálogo de impresión se elige «Guardar como PDF».
+function hojaDieta(d, items) {
+  const t = sumar(items), m = d.macros;
+  const tablas = COMIDAS.map(([k, n]) => {
+    const its = items.filter(it => it.comida === k);
+    if (!its.length) return "";
+    const s = sumar(its);
+    return `<h2>${n}</h2><table><tr><th>Alimento</th><th style="text-align:right">Cantidad</th><th style="text-align:right">kcal</th></tr>
+      ${its.map(it => `<tr><td>${esc(alim(it.alimento_id).nombre)}</td><td style="text-align:right">${f1(it.gramos)} g</td><td style="text-align:right">${Math.round(aporte(it).kcal)}</td></tr>`).join("")}
+      <tr class="tot"><td colspan="2">Total ${n.toLowerCase()}</td><td style="text-align:right">${Math.round(s.kcal)}</td></tr></table>`;
+  }).join("");
+  $("#hoja").innerHTML = `<h1>${esc(d.nombre)}</h1>
+    <div>Plan alimentario de <b>${esc(d.paciente)}</b> · ${new Date().toLocaleDateString("es-ES", {day:"numeric", month:"long", year:"numeric"})}</div>
+    ${d.descripcion ? `<p><i>${esc(d.descripcion)}</i></p>` : ""}
+    <div class="macrosr"><div><b>${d.kcal_objetivo}</b>kcal objetivo</div><div><b>${m.proteinas_g} g</b>Proteínas (${d.pct_proteinas}%)</div>
+      <div><b>${m.carbohidratos_g} g</b>Hidratos (${d.pct_carbohidratos}%)</div><div><b>${m.grasas_g} g</b>Grasas (${d.pct_grasas}%)</div></div>
+    ${tablas || "<p>Este plan todavía no tiene alimentos.</p>"}
+    ${items.length ? `<h2>Total del día</h2><p><b>${Math.round(t.kcal)} kcal</b> · Proteínas ${f1(t.p)} g · Hidratos ${f1(t.c)} g · Grasas ${f1(t.g)} g</p>` : ""}
+    <div class="pie">Las cantidades son en crudo o según se indique y orientativas. Consulta a tu nutricionista antes de hacer cambios.</div>`;
+  window.print();
+}
+// Desde el planificador imprime el estado actual (aunque no esté guardado); desde la lista, el plan guardado.
+async function imprimirDieta(id) {
+  await cargarAlimentos();
+  if (id) { const d = await api("/api/dietas/" + id); hojaDieta(d, d.items); }
+  else hojaDieta(PLAN.dieta, PLAN.items);
+}
+
 const ACTIVIDADES = [[1.2,"Sedentario"],[1.375,"Ligera"],[1.55,"Moderada"],[1.725,"Intensa"],[1.9,"Muy intensa"]];
-const hoy = () => new Date().toISOString().slice(0, 10);
 
 // Gráfico de evolución de peso en SVG puro: funciona sin internet ni librerías externas.
 function graficoPeso(medidas) {
@@ -250,7 +357,7 @@ async function ficha(id) {
       ${[...ms].reverse().map(x => `<tr><td>${esc(x.fecha)}</td><td>${x.peso_kg}</td><td>${x.altura_cm}</td><td>${x.imc}</td><td>${x.cintura_cm ?? "—"}</td><td>${x.cadera_cm ?? "—"}</td><td>${x.icc ?? "—"}</td><td>${x.brazo_cm ?? "—"}</td><td>${x.grasa_pct ?? "—"}</td>
         <td>${ms.length > 1 ? `<button class="sec" onclick="borrarMedida(${p.id}, ${x.id})">✕</button>` : ""}</td></tr>`).join("")}</table></div>
     <div class="card"><h3>Consultas</h3><table><tr><th>Fecha</th><th>Motivo</th><th>Peso</th><th>Notas</th></tr>
-      ${p.consultas.map(x => `<tr><td>${esc(x.fecha)}</td><td>${esc(x.motivo)}</td><td>${x.peso_kg ?? "—"}</td><td>${esc(x.notas)}</td></tr>`).join("")}</table></div>`);
+      ${p.consultas.map(x => `<tr><td>${esc(x.fecha)} ${esc(x.hora)}</td><td>${esc(x.motivo)}</td><td>${x.peso_kg ?? "—"}</td><td>${esc(x.notas)}</td></tr>`).join("")}</table></div>`);
 }
 
 async function guardarMedida(e, pid) {
