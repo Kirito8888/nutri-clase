@@ -1,0 +1,47 @@
+name: Construir Nutrium.exe
+
+on:
+  push:
+    branches: [main]
+    paths: ["app.py", "templates/**", "static/**", "requirements*.txt", ".github/workflows/build-exe.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements-build.txt
+      - name: Compilar
+        run: pyinstaller --noconfirm --clean --onefile --name Nutrium --add-data "templates;templates" app.py
+      - name: Prueba de humo (arranca y responde)
+        shell: pwsh
+        run: |
+          $env:NO_BROWSER = "1"; $env:PORT = "5055"
+          $p = Start-Process dist\Nutrium.exe -PassThru
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep 1
+            try { if ((Invoke-WebRequest http://127.0.0.1:5055/ -UseBasicParsing).StatusCode -eq 200) { $ok = $true; break } } catch {}
+          }
+          Stop-Process -Id $p.Id -Force
+          if (-not $ok) { throw "Nutrium.exe no respondió" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nutrium-exe
+          path: dist/Nutrium.exe
+      - name: Publicar en la release "ultima"
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ultima >/dev/null 2>&1 || gh release create ultima --title "Nutrium (última versión)" --notes "Descarga Nutrium.exe y ejecútalo con doble clic."
+          gh release upload ultima dist/Nutrium.exe --clobber
