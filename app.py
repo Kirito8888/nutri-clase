@@ -54,6 +54,18 @@ CREATE TABLE IF NOT EXISTS consultas (
     notas TEXT,
     estado TEXT NOT NULL DEFAULT 'programada'
 );
+CREATE TABLE IF NOT EXISTS medidas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    paciente_id INTEGER NOT NULL REFERENCES pacientes(id) ON DELETE CASCADE,
+    fecha TEXT NOT NULL,
+    peso_kg REAL NOT NULL,
+    altura_cm REAL NOT NULL,
+    cintura_cm REAL,
+    cadera_cm REAL,
+    brazo_cm REAL,
+    grasa_pct REAL,
+    notas TEXT
+);
 CREATE TABLE IF NOT EXISTS alimentos (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     nombre TEXT NOT NULL UNIQUE,
@@ -146,6 +158,19 @@ def init_db():
                 (4, "Mediterránea baja en grasa saturada", 2100, 20, 50, 30, "Más legumbres y pescado azul."),
             ],
         )
+    # Historial de medidas: se genera una vez a partir de consultas con peso (y el peso actual).
+    if db.execute("SELECT COUNT(*) FROM medidas").fetchone()[0] == 0:
+        db.execute(
+            "INSERT INTO medidas (paciente_id, fecha, peso_kg, altura_cm, notas)"
+            " SELECT c.paciente_id, c.fecha, c.peso_kg, p.altura_cm, 'Desde consulta'"
+            " FROM consultas c JOIN pacientes p ON p.id = c.paciente_id WHERE c.peso_kg IS NOT NULL"
+        )
+        db.execute(
+            "INSERT INTO medidas (paciente_id, fecha, peso_kg, altura_cm, notas)"
+            " SELECT p.id, ?, p.peso_kg, p.altura_cm, 'Medida inicial' FROM pacientes p"
+            " WHERE NOT EXISTS (SELECT 1 FROM medidas m WHERE m.paciente_id = p.id)",
+            (date.today().isoformat(),),
+        )
     db.executemany(
         "INSERT OR IGNORE INTO alimentos (nombre, categoria, kcal, proteinas, carbohidratos, grasas)"
         " VALUES (?,?,?,?,?,?)",
@@ -204,6 +229,35 @@ def calcular(peso, altura_cm, anios, sexo, actividad, pct=(25, 50, 25)):
     }
 
 
+def num(v, nombre, minimo, maximo, obligatorio=False):
+    """Convierte a float validando rango; devuelve None si está vacío y no es obligatorio."""
+    if v is None or str(v).strip() == "":
+        if obligatorio:
+            raise ValueError(f"{nombre} es obligatorio")
+        return None
+    x = float(v)
+    if not minimo <= x <= maximo:
+        raise ValueError(f"{nombre} debe estar entre {minimo} y {maximo}")
+    return x
+
+
+def sincronizar_ultima_medida(db, pid):
+    """El peso/altura del paciente reflejan siempre su medida más reciente."""
+    m = db.execute(
+        "SELECT peso_kg, altura_cm FROM medidas WHERE paciente_id = ? ORDER BY fecha DESC, id DESC LIMIT 1",
+        (pid,),
+    ).fetchone()
+    if m:
+        db.execute("UPDATE pacientes SET peso_kg = ?, altura_cm = ? WHERE id = ?", (m["peso_kg"], m["altura_cm"], pid))
+
+
+def medida_dict(row):
+    d = dict(row)
+    d["imc"] = round(d["peso_kg"] / (d["altura_cm"] / 100) ** 2, 1)
+    d["icc"] = round(d["cintura_cm"] / d["cadera_cm"], 2) if d["cintura_cm"] and d["cadera_cm"] else None
+    return d
+
+
 def paciente_dict(row):
     d = dict(row)
     d["edad"] = edad(d["fecha_nacimiento"])
@@ -237,23 +291,37 @@ def resumen():
     )
 
 
+def leer_paciente(d):
+    """Valida y normaliza los datos de un paciente (alta o edición)."""
+    if d.get("sexo") not in ("M", "F"):
+        raise ValueError("sexo no válido")
+    date.fromisoformat(d["fecha_nacimiento"])
+    return (
+        d["nombre"].strip(), d["apellidos"].strip(), d["sexo"], d["fecha_nacimiento"],
+        d.get("email", ""), d.get("telefono", ""),
+        num(d["altura_cm"], "Altura", 50, 250, True), num(d["peso_kg"], "Peso", 2, 500, True),
+        num(d.get("actividad") or 1.375, "Actividad", 1, 2.5), d.get("objetivo", ""),
+    )
+
+
 @app.route("/api/pacientes", methods=["GET", "POST"])
 def pacientes():
     db = get_db()
     if request.method == "POST":
         d = request.get_json(force=True)
         try:
+            v = leer_paciente(d)
             cur = db.execute(
                 "INSERT INTO pacientes (nombre, apellidos, sexo, fecha_nacimiento, email, telefono,"
-                " altura_cm, peso_kg, actividad, objetivo) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (
-                    d["nombre"].strip(), d["apellidos"].strip(), d["sexo"], d["fecha_nacimiento"],
-                    d.get("email", ""), d.get("telefono", ""), float(d["altura_cm"]),
-                    float(d["peso_kg"]), float(d.get("actividad", 1.375)), d.get("objetivo", ""),
-                ),
+                " altura_cm, peso_kg, actividad, objetivo) VALUES (?,?,?,?,?,?,?,?,?,?)", v,
+            )
+            db.execute(
+                "INSERT INTO medidas (paciente_id, fecha, peso_kg, altura_cm, notas) VALUES (?,?,?,?,?)",
+                (cur.lastrowid, date.today().isoformat(), v[7], v[6], "Medida inicial"),
             )
             db.commit()
-        except (KeyError, ValueError, sqlite3.IntegrityError) as e:
+        except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as e:
+            db.rollback()
             return jsonify(error=f"Datos no válidos: {e}"), 400
         return jsonify(id=cur.lastrowid), 201
     q = f"%{request.args.get('q', '')}%"
@@ -263,7 +331,7 @@ def pacientes():
     return jsonify([paciente_dict(r) for r in rows])
 
 
-@app.route("/api/pacientes/<int:pid>", methods=["GET", "DELETE"])
+@app.route("/api/pacientes/<int:pid>", methods=["GET", "PUT", "DELETE"])
 def paciente(pid):
     db = get_db()
     row = db.execute("SELECT * FROM pacientes WHERE id = ?", (pid,)).fetchone()
@@ -273,12 +341,65 @@ def paciente(pid):
         db.execute("DELETE FROM pacientes WHERE id = ?", (pid,))
         db.commit()
         return "", 204
+    if request.method == "PUT":
+        d = request.get_json(force=True)
+        try:
+            # Peso y altura se editan en Medidas; aquí se conservan los actuales.
+            d = {**d, "peso_kg": row["peso_kg"], "altura_cm": row["altura_cm"]}
+            db.execute(
+                "UPDATE pacientes SET nombre=?, apellidos=?, sexo=?, fecha_nacimiento=?, email=?, telefono=?,"
+                " altura_cm=?, peso_kg=?, actividad=?, objetivo=? WHERE id=?", (*leer_paciente(d), pid),
+            )
+            db.commit()
+        except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as e:
+            db.rollback()
+            return jsonify(error=f"Datos no válidos: {e}"), 400
+        row = db.execute("SELECT * FROM pacientes WHERE id = ?", (pid,)).fetchone()
     d = paciente_dict(row)
     d["consultas"] = [
         dict(r) for r in db.execute("SELECT * FROM consultas WHERE paciente_id = ? ORDER BY fecha DESC", (pid,))
     ]
     d["dietas"] = [dict(r) for r in db.execute("SELECT * FROM dietas WHERE paciente_id = ?", (pid,))]
+    d["medidas"] = [
+        medida_dict(r)
+        for r in db.execute("SELECT * FROM medidas WHERE paciente_id = ? ORDER BY fecha, id", (pid,))
+    ]
     return jsonify(d)
+
+
+@app.route("/api/pacientes/<int:pid>/medidas", methods=["POST"])
+def medidas_alta(pid):
+    db = get_db()
+    if db.execute("SELECT 1 FROM pacientes WHERE id = ?", (pid,)).fetchone() is None:
+        return jsonify(error="Paciente no encontrado"), 404
+    d = request.get_json(force=True)
+    try:
+        fecha = d.get("fecha") or date.today().isoformat()
+        date.fromisoformat(fecha)
+        db.execute(
+            "INSERT INTO medidas (paciente_id, fecha, peso_kg, altura_cm, cintura_cm, cadera_cm, brazo_cm,"
+            " grasa_pct, notas) VALUES (?,?,?,?,?,?,?,?,?)",
+            (pid, fecha, num(d.get("peso_kg"), "Peso", 2, 500, True), num(d.get("altura_cm"), "Altura", 50, 250, True),
+             num(d.get("cintura_cm"), "Cintura", 20, 300), num(d.get("cadera_cm"), "Cadera", 20, 300),
+             num(d.get("brazo_cm"), "Brazo", 5, 100), num(d.get("grasa_pct"), "% grasa", 1, 80), d.get("notas", "")),
+        )
+        sincronizar_ultima_medida(db, pid)
+        db.commit()
+    except (ValueError, TypeError, sqlite3.IntegrityError) as e:
+        db.rollback()
+        return jsonify(error=f"Datos no válidos: {e}"), 400
+    return jsonify(ok=True), 201
+
+
+@app.route("/api/pacientes/<int:pid>/medidas/<int:mid>", methods=["DELETE"])
+def medidas_baja(pid, mid):
+    db = get_db()
+    if db.execute("SELECT COUNT(*) FROM medidas WHERE paciente_id = ?", (pid,)).fetchone()[0] <= 1:
+        return jsonify(error="El paciente debe conservar al menos una medida"), 400
+    db.execute("DELETE FROM medidas WHERE id = ? AND paciente_id = ?", (mid, pid))
+    sincronizar_ultima_medida(db, pid)
+    db.commit()
+    return "", 204
 
 
 @app.route("/api/consultas", methods=["GET", "POST"])
