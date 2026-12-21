@@ -103,38 +103,90 @@ const vistas = {
 const barra = (p, c, g) => `<div class="macro"><i style="width:${p}%;background:#10B981" title="Proteínas"></i><i style="width:${c}%;background:#3B82F6" title="Hidratos"></i><i style="width:${g}%;background:#F59E0B" title="Grasas"></i></div>
   <div class="muted">Proteínas ${p}% · Hidratos ${c}% · Grasas ${g}%</div>`;
 
+const ACTIVIDADES = [[1.2,"Sedentario"],[1.375,"Ligera"],[1.55,"Moderada"],[1.725,"Intensa"],[1.9,"Muy intensa"]];
+const hoy = () => new Date().toISOString().slice(0, 10);
+
+// Gráfico de evolución de peso en SVG puro: funciona sin internet ni librerías externas.
+function graficoPeso(medidas) {
+  if (!medidas.length) return '<p class="muted">Sin medidas registradas.</p>';
+  const W = 640, H = 240, L = 44, R = 16, T = 16, B = 30;
+  const t = medidas.map(m => new Date(m.fecha).getTime()), v = medidas.map(m => m.peso_kg);
+  const t0 = Math.min(...t), t1 = Math.max(...t);
+  const lo = Math.floor(Math.min(...v) - 1), hi = Math.ceil(Math.max(...v) + 1);
+  const x = ms => L + (t1 === t0 ? (W - L - R) / 2 : (ms - t0) / (t1 - t0) * (W - L - R));
+  const y = kg => T + (hi - kg) / (hi - lo) * (H - T - B);
+  const pts = medidas.map((m, i) => [x(t[i]), y(v[i])]);
+  const ejeY = [0, 1, 2, 3, 4].map(i => { const kg = lo + (hi - lo) * i / 4; return `<line x1="${L}" x2="${W - R}" y1="${y(kg)}" y2="${y(kg)}" stroke="#E2E8F0"/><text x="${L - 6}" y="${y(kg) + 4}" text-anchor="end" font-size="11" fill="#64748B">${kg.toFixed(1)}</text>`; }).join("");
+  const ejeX = medidas.map((m, i) => (i === 0 || i === medidas.length - 1 || medidas.length <= 6)
+    ? `<text x="${pts[i][0]}" y="${H - 8}" text-anchor="middle" font-size="11" fill="#64748B">${esc(m.fecha.slice(5))}</text>` : "").join("");
+  const linea = pts.map(p => p.join(",")).join(" ");
+  const puntos = pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="4" fill="#10B981"><title>${esc(medidas[i].fecha)}: ${v[i]} kg</title></circle>`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px" role="img" aria-label="Evolución del peso">${ejeY}${ejeX}
+    <polyline points="${linea}" fill="none" stroke="#059669" stroke-width="2.5"/>${puntos}</svg>`;
+}
+
 async function ficha(id) {
   const p = await api("/api/pacientes/" + id), c = p.calculos, m = c.macros;
+  const ms = p.medidas, ini = ms[0], fin = ms[ms.length - 1], dif = ms.length > 1 ? (fin.peso_kg - ini.peso_kg).toFixed(1) : null;
   vista(`<button class="sec" onclick="vistas.pacientes()">← Volver</button>
     <h1 style="margin-top:14px">${esc(p.nombre)} ${esc(p.apellidos)}</h1>
     <div class="grid">
       <div class="card"><div class="stat">${c.imc}</div><div class="muted">IMC · ${c.categoria_imc}</div></div>
       <div class="card"><div class="stat">${c.tmb}</div><div class="muted">TMB kcal (Mifflin-St Jeor)</div></div>
-      <div class="card"><div class="stat">${c.get}</div><div class="muted">Gasto energético total kcal</div></div>
+      <div class="card"><div class="stat">${c.get}</div><div class="muted">Gasto energético total kcal (TMB × ${p.actividad})</div></div>
     </div>
+    <div class="card"><h3>Evolución del peso</h3>${graficoPeso(ms)}
+      ${dif !== null ? `<p class="muted">Variación desde ${esc(ini.fecha)}: <b>${dif > 0 ? "+" : ""}${dif} kg</b></p>` : ""}</div>
     <div class="card"><h3>Macronutrientes (25/50/25)</h3>
       <p>Proteínas ${m.proteinas.g} g (${m.proteinas.kcal} kcal) · Hidratos ${m.carbohidratos.g} g (${m.carbohidratos.kcal} kcal) · Grasas ${m.grasas.g} g (${m.grasas.kcal} kcal)</p>${barra(25, 50, 25)}</div>
     <div class="card"><h3>Datos</h3><p>${p.edad} años · ${p.altura_cm} cm · ${p.peso_kg} kg · ${esc(p.email)} · ${esc(p.telefono)}<br>Objetivo: ${esc(p.objetivo)}</p>
-      <button class="sec" onclick="borrar(${p.id})">Eliminar paciente</button></div>
+      <button class="sec" onclick="formPaciente(${p.id})">Editar datos</button>
+      <button class="sec" onclick="borrar(${p.id})">Eliminar paciente</button><div id="form"></div></div>
+    <div class="card"><h3>Medidas antropométricas</h3>
+      <form class="f" onsubmit="guardarMedida(event, ${p.id})">
+        <input name="fecha" type="date" value="${hoy()}" required title="Fecha">
+        <input name="peso_kg" type="number" step="0.1" placeholder="Peso (kg)" value="${p.peso_kg}" required>
+        <input name="altura_cm" type="number" step="0.1" placeholder="Altura (cm)" value="${p.altura_cm}" required>
+        <input name="cintura_cm" type="number" step="0.1" placeholder="Cintura (cm)">
+        <input name="cadera_cm" type="number" step="0.1" placeholder="Cadera (cm)">
+        <input name="brazo_cm" type="number" step="0.1" placeholder="Brazo (cm)">
+        <input name="grasa_pct" type="number" step="0.1" placeholder="% grasa">
+        <input name="notas" placeholder="Notas"><button>Añadir medida</button></form>
+      <table style="margin-top:12px"><tr><th>Fecha</th><th>Peso</th><th>Altura</th><th>IMC</th><th>Cintura</th><th>Cadera</th><th>ICC</th><th>Brazo</th><th>% grasa</th><th></th></tr>
+      ${[...ms].reverse().map(x => `<tr><td>${esc(x.fecha)}</td><td>${x.peso_kg}</td><td>${x.altura_cm}</td><td>${x.imc}</td><td>${x.cintura_cm ?? "—"}</td><td>${x.cadera_cm ?? "—"}</td><td>${x.icc ?? "—"}</td><td>${x.brazo_cm ?? "—"}</td><td>${x.grasa_pct ?? "—"}</td>
+        <td>${ms.length > 1 ? `<button class="sec" onclick="borrarMedida(${p.id}, ${x.id})">✕</button>` : ""}</td></tr>`).join("")}</table></div>
     <div class="card"><h3>Consultas</h3><table><tr><th>Fecha</th><th>Motivo</th><th>Peso</th><th>Notas</th></tr>
       ${p.consultas.map(x => `<tr><td>${esc(x.fecha)}</td><td>${esc(x.motivo)}</td><td>${x.peso_kg ?? "—"}</td><td>${esc(x.notas)}</td></tr>`).join("")}</table></div>`);
 }
 
+async function guardarMedida(e, pid) {
+  e.preventDefault();
+  const r = await post(`/api/pacientes/${pid}/medidas`, Object.fromEntries(new FormData(e.target)));
+  if (r.error) alert(r.error); else ficha(pid);
+}
+async function borrarMedida(pid, mid) {
+  const r = await api(`/api/pacientes/${pid}/medidas/${mid}`, {method:"DELETE"});
+  if (r.error) alert(r.error); else ficha(pid);
+}
 async function borrar(id) { if (confirm("¿Eliminar paciente y sus datos?")) { await api("/api/pacientes/" + id, {method:"DELETE"}); vistas.pacientes(); } }
 
-function formPaciente() {
-  $("#form").innerHTML = `<form class="card f" onsubmit="guardarPaciente(event)">
-    <input name="nombre" placeholder="Nombre" required><input name="apellidos" placeholder="Apellidos" required>
-    <select name="sexo"><option value="F">Mujer</option><option value="M">Hombre</option></select>
-    <input name="fecha_nacimiento" type="date" required><input name="email" type="email" placeholder="Email"><input name="telefono" placeholder="Teléfono">
-    <input name="altura_cm" type="number" step="0.1" placeholder="Altura (cm)" required><input name="peso_kg" type="number" step="0.1" placeholder="Peso (kg)" required>
-    <select name="actividad"><option value="1.2">Sedentario</option><option value="1.375" selected>Ligera</option><option value="1.55">Moderada</option><option value="1.725">Intensa</option></select>
-    <input name="objetivo" placeholder="Objetivo"><button>Guardar</button></form>`;
+// Alta (sin id) o edición de datos del paciente (con id). Peso/altura se gestionan en Medidas al editar.
+async function formPaciente(id) {
+  const p = id ? await api("/api/pacientes/" + id) : {sexo:"F", actividad:1.375};
+  const v = k => esc(p[k] ?? "");
+  $("#form").innerHTML = `<form class="card f" onsubmit="guardarPaciente(event, ${id || 0})">
+    <input name="nombre" placeholder="Nombre" value="${v("nombre")}" required><input name="apellidos" placeholder="Apellidos" value="${v("apellidos")}" required>
+    <select name="sexo"><option value="F" ${p.sexo === "F" ? "selected" : ""}>Mujer</option><option value="M" ${p.sexo === "M" ? "selected" : ""}>Hombre</option></select>
+    <input name="fecha_nacimiento" type="date" value="${v("fecha_nacimiento")}" required title="Fecha de nacimiento"><input name="email" type="email" placeholder="Email" value="${v("email")}"><input name="telefono" placeholder="Teléfono" value="${v("telefono")}">
+    ${id ? "" : `<input name="altura_cm" type="number" step="0.1" placeholder="Altura (cm)" required><input name="peso_kg" type="number" step="0.1" placeholder="Peso (kg)" required>`}
+    <select name="actividad" title="Nivel de actividad">${ACTIVIDADES.map(([k, n]) => `<option value="${k}" ${Number(p.actividad) === k ? "selected" : ""}>${n} (×${k})</option>`).join("")}</select>
+    <input name="objetivo" placeholder="Objetivo" value="${v("objetivo")}"><button>Guardar</button></form>`;
 }
-async function guardarPaciente(e) {
+async function guardarPaciente(e, id) {
   e.preventDefault();
-  const r = await post("/api/pacientes", Object.fromEntries(new FormData(e.target)));
-  if (r.error) alert(r.error); else vistas.pacientes();
+  const d = Object.fromEntries(new FormData(e.target));
+  const r = id ? await api("/api/pacientes/" + id, {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify(d)}) : await post("/api/pacientes", d);
+  if (r.error) alert(r.error); else if (id) ficha(id); else vistas.pacientes();
 }
 
 $("#menu").addEventListener("click", e => {
