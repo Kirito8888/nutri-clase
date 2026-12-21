@@ -84,17 +84,29 @@ const vistas = {
     vista(`<h1>Agenda</h1><div class="card"><table><tr><th>Fecha</th><th>Paciente</th><th>Motivo</th><th>Peso</th><th>Estado</th></tr>
       ${l.map(c => `<tr><td>${esc(c.fecha)}</td><td>${esc(c.paciente)}</td><td>${esc(c.motivo)}</td><td>${c.peso_kg ?? "—"}</td><td><span class="tag">${esc(c.estado)}</span></td></tr>`).join("")}</table></div>`);
   },
-  async alimentos(q = "") {
-    const l = await api("/api/alimentos?q=" + encodeURIComponent(q));
-    vista(`<h1>Alimentos</h1><div class="bar"><input id="q" placeholder="Buscar alimento o categoría..." value="${esc(q)}"><button onclick="vistas.alimentos($('#q').value)">Buscar</button></div>
-      <div class="card"><p class="muted">Valores por 100 g</p><table><tr><th>Alimento</th><th>Categoría</th><th>kcal</th><th>Prot.</th><th>Hidr.</th><th>Grasas</th></tr>
-      ${l.map(a => `<tr><td>${esc(a.nombre)}</td><td>${esc(a.categoria)}</td><td>${a.kcal}</td><td>${a.proteinas}</td><td>${a.carbohidratos}</td><td>${a.grasas}</td></tr>`).join("")}</table></div>`);
+  async alimentos() {
+    const l = await cargarAlimentos();
+    const cats = [...new Set(l.map(a => a.categoria))].sort();
+    vista(`<h1>Alimentos <span class="muted">(${l.length})</span></h1>
+      <div class="bar"><input id="q" placeholder="Buscar alimento o categoría..." oninput="filtrarAlimentos()">
+        <select id="cat" onchange="filtrarAlimentos()"><option value="">Todas las categorías</option>${cats.map(c => `<option>${esc(c)}</option>`).join("")}</select></div>
+      <div class="card"><p class="muted">Valores por 100 g</p><table><thead><tr><th>Alimento</th><th>Categoría</th><th>kcal</th><th>Prot.</th><th>Hidr.</th><th>Grasas</th></tr></thead><tbody id="filas"></tbody></table></div>`);
+    filtrarAlimentos();
   },
   async dietas() {
-    const l = await api("/api/dietas");
+    const l = await api("/api/dietas"), pac = await api("/api/pacientes");
     vista(`<h1>Dietas</h1>` + l.map(d => `<div class="card"><b>${esc(d.nombre)}</b> <span class="muted">· ${esc(d.paciente)}</span>
       <p>${d.kcal_objetivo} kcal · P ${d.macros.proteinas_g} g · H ${d.macros.carbohidratos_g} g · G ${d.macros.grasas_g} g</p>${barra(d.pct_proteinas, d.pct_carbohidratos, d.pct_grasas)}
-      <p class="muted">${esc(d.descripcion)}</p></div>`).join(""));
+      <p class="muted">${esc(d.descripcion)}</p><button onclick="planificador(${d.id})">Planificar comidas</button>
+      <button class="sec" onclick="borrarDieta(${d.id})">Eliminar</button></div>`).join("") + `
+      <div class="card"><h3>Nueva dieta</h3><form class="f" onsubmit="guardarDieta(event)">
+        <select name="paciente_id" required>${pac.map(p => `<option value="${p.id}">${esc(p.nombre)} ${esc(p.apellidos)}</option>`).join("")}</select>
+        <input name="nombre" placeholder="Nombre de la dieta" required>
+        <input name="kcal_objetivo" type="number" placeholder="Kcal objetivo" required>
+        <input name="pct_proteinas" type="number" placeholder="% proteínas" value="25" required>
+        <input name="pct_carbohidratos" type="number" placeholder="% hidratos" value="50" required>
+        <input name="pct_grasas" type="number" placeholder="% grasas" value="25" required>
+        <input name="descripcion" placeholder="Descripción"><button>Crear dieta</button></form></div>`);
   },
   recetas() { vista(`<h1>Recetas</h1><div class="card muted">Módulo pendiente.</div>`); },
   mensajes() { vista(`<h1>Mensajes</h1><div class="card muted">Módulo pendiente.</div>`); },
@@ -102,6 +114,88 @@ const vistas = {
 
 const barra = (p, c, g) => `<div class="macro"><i style="width:${p}%;background:#10B981" title="Proteínas"></i><i style="width:${c}%;background:#3B82F6" title="Hidratos"></i><i style="width:${g}%;background:#F59E0B" title="Grasas"></i></div>
   <div class="muted">Proteínas ${p}% · Hidratos ${c}% · Grasas ${g}%</div>`;
+
+
+// ---------- Alimentos (caché local) y planificador de dietas ----------
+// Los alimentos se descargan una vez del servidor local; buscar y sumar es 100 % cliente (sin internet).
+let ALIM = null;
+async function cargarAlimentos() { return ALIM ??= await api("/api/alimentos"); }
+const norm = t => String(t ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const coincide = (a, q) => !q || norm(a.nombre + " " + a.categoria).includes(norm(q));
+
+function filtrarAlimentos() {
+  const q = $("#q").value, c = $("#cat").value;
+  $("#filas").innerHTML = ALIM.filter(a => coincide(a, q) && (!c || a.categoria === c)).map(a =>
+    `<tr><td>${esc(a.nombre)}</td><td>${esc(a.categoria)}</td><td>${a.kcal}</td><td>${a.proteinas}</td><td>${a.carbohidratos}</td><td>${a.grasas}</td></tr>`).join("")
+    || '<tr><td colspan="6" class="muted">Sin resultados</td></tr>';
+}
+
+async function guardarDieta(e) {
+  e.preventDefault();
+  const r = await post("/api/dietas", Object.fromEntries(new FormData(e.target)));
+  if (r.error) alert(r.error); else planificador(r.id);
+}
+async function borrarDieta(id) { if (confirm("¿Eliminar dieta y su plan?")) { await api("/api/dietas/" + id, {method:"DELETE"}); vistas.dietas(); } }
+
+const COMIDAS = [["desayuno","Desayuno"],["media_manana","Media mañana"],["comida","Comida"],["merienda","Merienda"],["cena","Cena"]];
+let PLAN = null; // {dieta, items:[{comida, alimento_id, gramos}]}
+const alim = id => ALIM.find(a => a.id === id);
+const f1 = n => (Math.round(n * 10) / 10).toString();
+// Aporte de un alimento para los gramos indicados (valores base por 100 g).
+const aporte = it => { const a = alim(it.alimento_id), k = it.gramos / 100;
+  return {kcal: a.kcal * k, p: a.proteinas * k, c: a.carbohidratos * k, g: a.grasas * k}; };
+const sumar = items => items.reduce((t, it) => { const x = aporte(it); t.kcal += x.kcal; t.p += x.p; t.c += x.c; t.g += x.g; return t; }, {kcal:0, p:0, c:0, g:0});
+
+async function planificador(id) {
+  await cargarAlimentos();
+  const d = await api("/api/dietas/" + id);
+  PLAN = {dieta: d, items: d.items.map(i => ({...i}))};
+  vista(`<button class="sec" onclick="vistas.dietas()">← Volver</button>
+    <h1 style="margin-top:14px">${esc(d.nombre)} <span class="muted">· ${esc(d.paciente)}</span></h1>
+    <div class="card" id="totales"></div>
+    ${COMIDAS.map(([k, n]) => `<div class="card"><h3>${n} <span class="muted" id="sub-${k}"></span></h3>
+      <div class="bar"><input list="dl-${k}" id="in-${k}" placeholder="Buscar alimento y pulsar Intro..." onchange="anadir('${k}')" autocomplete="off">
+        <input id="g-${k}" type="number" min="1" value="100" style="width:90px" title="Gramos"></div>
+      <datalist id="dl-${k}">${ALIM.map(a => `<option value="${esc(a.nombre)}">`).join("")}</datalist>
+      <table id="t-${k}"></table></div>`).join("")}
+    <button onclick="guardarPlan()">Guardar plan</button> <span class="muted" id="estado"></span>`);
+  pintarPlan();
+}
+
+function anadir(k) {
+  const nombre = $("#in-" + k).value, g = Number($("#g-" + k).value);
+  const a = ALIM.find(x => norm(x.nombre) === norm(nombre)) || ALIM.filter(x => coincide(x, nombre))[0];
+  if (!a || !(g > 0)) return;
+  PLAN.items.push({comida: k, alimento_id: a.id, gramos: g});
+  $("#in-" + k).value = ""; pintarPlan(); $("#in-" + k).focus();
+}
+function quitar(i) { PLAN.items.splice(i, 1); pintarPlan(); }
+function cambiarGramos(i, v) { v = Number(v); if (v > 0) { PLAN.items[i].gramos = v; pintarPlan(false); } }
+
+// Recalcula totales por comida y del día al instante; no hace ninguna petición.
+function pintarPlan(tablas = true) {
+  const d = PLAN.dieta;
+  for (const [k] of COMIDAS) {
+    const its = PLAN.items.map((it, i) => ({...it, i})).filter(it => it.comida === k), t = sumar(its);
+    if (tablas) $("#t-" + k).innerHTML = its.length ? `<tr><th>Alimento</th><th>Gramos</th><th>kcal</th><th>P</th><th>H</th><th>G</th><th></th></tr>` + its.map(it => {
+      const x = aporte(it); return `<tr><td>${esc(alim(it.alimento_id).nombre)}</td>
+        <td><input type="number" min="1" value="${it.gramos}" style="width:80px" onchange="cambiarGramos(${it.i}, this.value)"></td>
+        <td>${f1(x.kcal)}</td><td>${f1(x.p)}</td><td>${f1(x.c)}</td><td>${f1(x.g)}</td><td><button class="sec" onclick="quitar(${it.i})">✕</button></td></tr>`; }).join("")
+      : '<tr><td class="muted">Sin alimentos</td></tr>';
+    $("#sub-" + k).textContent = `· ${f1(t.kcal)} kcal · P ${f1(t.p)} · H ${f1(t.c)} · G ${f1(t.g)}`;
+  }
+  const t = sumar(PLAN.items), m = d.macros;
+  const fila = (n, v, obj, u) => `<td>${n}</td><td><b>${f1(v)}${u}</b></td><td class="muted">${f1(obj)}${u}</td><td style="color:${v > obj * 1.05 ? "#DC2626" : "#059669"}">${v > obj ? "+" : ""}${f1(v - obj)}${u}</td>`;
+  $("#totales").innerHTML = `<h3>Total del día</h3><table><tr><th>Nutriente</th><th>Plan</th><th>Objetivo</th><th>Diferencia</th></tr>
+    <tr>${fila("Calorías", t.kcal, d.kcal_objetivo, " kcal")}</tr><tr>${fila("Proteínas", t.p, m.proteinas_g, " g")}</tr>
+    <tr>${fila("Hidratos", t.c, m.carbohidratos_g, " g")}</tr><tr>${fila("Grasas", t.g, m.grasas_g, " g")}</tr></table>
+    <div style="margin-top:10px">${t.kcal ? barra(Math.round(t.p * 400 / (t.p * 4 + t.c * 4 + t.g * 9)), Math.round(t.c * 400 / (t.p * 4 + t.c * 4 + t.g * 9)), Math.round(t.g * 900 / (t.p * 4 + t.c * 4 + t.g * 9))) : '<span class="muted">Añade alimentos para ver el reparto de macros.</span>'}</div>`;
+}
+
+async function guardarPlan() {
+  const r = await api(`/api/dietas/${PLAN.dieta.id}/plan`, {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({items: PLAN.items})});
+  $("#estado").textContent = r.error ? r.error : "Plan guardado ✓";
+}
 
 const ACTIVIDADES = [[1.2,"Sedentario"],[1.375,"Ligera"],[1.55,"Moderada"],[1.725,"Intensa"],[1.9,"Muy intensa"]];
 const hoy = () => new Date().toISOString().slice(0, 10);
