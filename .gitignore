@@ -1,2 +1,7 @@
 nutrium.db
 __pycache__/
+build/
+dist/
+*.spec
+.venv/
+.venv-build/
